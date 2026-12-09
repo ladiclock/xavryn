@@ -1,6 +1,5 @@
 {
     "name": "xavryn",
-    "version": "0.1.0",
     "description": "Turn raster images into clean, compact SVGs with smooth Bézier curves and fitted gradients locally in the browser.",
     "private": true,
     "scripts": {

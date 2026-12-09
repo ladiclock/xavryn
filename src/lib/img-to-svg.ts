@@ -27,11 +27,13 @@ interface Params {
     cornerWindow: number;
     minRingArea: number;
     edgeT: number;
+    meshTol: number;
+    meshMaxNodes: number;
 }
 
 interface PathItem {
     d: string;
-    fill: string;
+    fill: string | MeshFill;
 }
 
 interface RenderContext {
@@ -157,6 +159,8 @@ function derive(o: RequiredSVGOptions, w: number, h: number): Params {
         cornerWindow: Math.min(12, Math.max(2, Math.round(3.2 * s))),
         minRingArea: 2.4 * s * s,
         edgeT: 0.02 * Math.sqrt(k),
+        meshTol: 0.016 * k,
+        meshMaxNodes: 100,
     };
 }
 
@@ -1426,7 +1430,7 @@ function fitFill(
     W: number,
     flatOnly: boolean,
     ctx: RenderContext
-): string {
+): string | MeshFill {
     const { p, w, lab, fmt, fmtT } = ctx;
 
     let inner: number[] = [];
@@ -1553,6 +1557,58 @@ function fitFill(
 
     const stops = makeStops(best.prof, mean, B, p);
     if (stops.length < 2) return flat;
+
+    /* Judge the simple gradient as it will really render (stops interpolated in sRGB). If it is not
+       practically the same as the original, a mesh gets a chance; it must be clearly better to win. */
+    if ("dx" in best || best.prof.tmax > 0) {
+        if ("dx" in best) for (let j = 0; j < n; j++) ts[j] = (xs[j] - mx) * best.dx + (ys[j] - my) * best.dy;
+        else for (let j = 0; j < n; j++) ts[j] = Math.hypot(xs[j] - best.cx, ys[j] - best.cy);
+        const S: MeshSamples = {
+            n,
+            x: xs,
+            y: ys,
+            rgb: new Float64Array(n * 3),
+            lab: new Float64Array(n * 3),
+            cap: p.meshTol * p.meshTol,
+        };
+        const res2 = new Float64Array(n);
+        const pc = new Float64Array(3);
+        for (let j = 0; j < n; j++) {
+            for (let c = 0; c < 3; c++) S.lab[3 * j + c] = cols[3 * j + c] + mean[c];
+            const rgb = oklabToRgb01(S.lab[3 * j], S.lab[3 * j + 1], S.lab[3 * j + 2]);
+            S.rgb[3 * j] = rgb[0];
+            S.rgb[3 * j + 1] = rgb[1];
+            S.rgb[3 * j + 2] = rgb[2];
+            stopColorAt(stops, (ts[j] - best.prof.tmin) / best.prof.span, pc);
+            const l = srgbToLabFast(pc[0], pc[1], pc[2]);
+            res2[j] = (l[0] - S.lab[3 * j]) ** 2 + (l[1] - S.lab[3 * j + 1]) ** 2 + (l[2] - S.lab[3 * j + 2]) ** 2;
+        }
+        const simple = residualStats(res2);
+        if (!withinTol(simple.mse, simple.p95, simple.p99, p)) {
+            let rx0 = Infinity,
+                ry0 = Infinity,
+                rx1 = -Infinity,
+                ry1 = -Infinity;
+            for (let j = 0; j < px.length; j++) {
+                const x = px[j] % w,
+                    y = (px[j] / w) | 0;
+                if (x < rx0) rx0 = x;
+                if (x > rx1) rx1 = x;
+                if (y < ry0) ry0 = y;
+                if (y > ry1) ry1 = y;
+            }
+            const pad = p.expand + 1.5;
+            const mesh = fitAdaptiveMesh(S, [rx0 - pad, ry0 - pad, rx1 + 1 + pad, ry1 + 1 + pad], p);
+            if (mesh && mesh.st.mse <= (mesh.ok ? 0.7 : 0.5) * simple.mse) {
+                const a = meshMarkup(mesh.st, false, ctx.gradCount, fmt, fmtT);
+                const b = meshMarkup(mesh.st, true, ctx.gradCount, fmt, fmtT);
+                const pick = a.defs.length + a.body.length <= b.defs.length + b.body.length ? a : b;
+                ctx.gradCount += pick.made;
+                return { defs: pick.defs, body: pick.body, mask: pick.mask };
+            }
+        }
+    }
+
     const id = "g" + ctx.gradCount++;
     const stopTags = (off: (t: number) => number) =>
         stops.map((s) => `<stop offset="${fmtT(off(s.t))}" stop-color="${hex(s.rgb)}"/>`).join("");
@@ -1574,6 +1630,487 @@ function fitFill(
         );
     }
     return `url(#${id})`;
+}
+
+/* ------------------------------------------------------------ mesh gradients */
+
+/*
+ * A mesh gradient is a grid of colour nodes; colour is interpolated bilinearly inside each patch
+ * (this is exactly how SVG 2 <meshgradient> colours its patches). No browser renders native
+ * <meshgradient>, so the mesh is emitted with plain SVG 1.1 instead: every grid row is one horizontal
+ * multi-stop <linearGradient>, and a band between two rows is "top row gradient, then bottom row
+ * gradient faded in by a vertical black-to-white mask", which equals (1-v)*top + v*bottom.
+ * Cost: one gradient per grid line, two rects per band, one shared mask.
+ */
+
+interface MeshSamples {
+    n: number;
+    x: Float64Array;
+    y: Float64Array;
+    /** Target colour as sRGB 0..1: the space the renderer interpolates in. */
+    rgb: Float64Array;
+    /** The same colour in OKLab: the space the error is judged in. */
+    lab: Float64Array;
+    /** Mean-square error above which a fit cannot pass, so its percentiles are never needed. */
+    cap: number;
+}
+
+interface MeshState {
+    X: number[];
+    Y: number[];
+    /** (rows+1) x (cols+1) node colours, sRGB 0..1, row-major. */
+    nodes: Float64Array;
+    mse: number;
+    p95: number;
+    p99: number;
+    res2: Float64Array;
+}
+
+/** What `fitFill` returns when a region needs a mesh: gradient defs plus the clipped-to-region body. */
+interface MeshFill {
+    defs: string;
+    body: string;
+    mask: "mv" | "mh";
+}
+
+const MESH_SCRATCH = new Float32Array(3);
+let MESH_M = new Float64Array(0);
+let MESH_CI = new Int32Array(0);
+let MESH_UV = new Float64Array(0);
+const MESH_IDX = new Int32Array(4);
+const MESH_WT = new Float64Array(4);
+
+/** Piecewise-linear colour (sRGB) of a stop list at offset u, as SVG pads beyond the end stops. */
+function stopColorAt(stops: { t: number; rgb: number[] }[], u: number, out: Float64Array): void {
+    const n = stops.length;
+    if (u <= stops[0].t) {
+        out[0] = stops[0].rgb[0];
+        out[1] = stops[0].rgb[1];
+        out[2] = stops[0].rgb[2];
+        return;
+    }
+    if (u >= stops[n - 1].t) {
+        out[0] = stops[n - 1].rgb[0];
+        out[1] = stops[n - 1].rgb[1];
+        out[2] = stops[n - 1].rgb[2];
+        return;
+    }
+    let k = 1;
+    while (stops[k].t < u) k++;
+    const a = stops[k - 1],
+        b = stops[k];
+    const f = (u - a.t) / (b.t - a.t || 1);
+    for (let c = 0; c < 3; c++) out[c] = a.rgb[c] + (b.rgb[c] - a.rgb[c]) * f;
+}
+
+/** OKLab of an sRGB 0..1 colour (8-bit table lookup: the SVG will be 8-bit anyway). */
+function srgbToLabFast(r: number, g: number, b: number): Float32Array {
+    linToOklab(
+        S2L[Math.round(clamp01(r) * 255)],
+        S2L[Math.round(clamp01(g) * 255)],
+        S2L[Math.round(clamp01(b) * 255)],
+        MESH_SCRATCH,
+        0
+    );
+    return MESH_SCRATCH;
+}
+
+/** Error summary of per-sample squared residuals: mean square and the 95th percentile magnitude. */
+function residualStats(res2: Float64Array, cap = Infinity): { mse: number; p95: number; p99: number } {
+    const n = res2.length;
+    let s = 0;
+    for (let j = 0; j < n; j++) s += res2[j];
+    if (s / n > cap) return { mse: s / n, p95: Infinity, p99: Infinity };
+    const sorted = Float64Array.from(res2).sort();
+    const q = (f: number): number => Math.sqrt(sorted[Math.min(n - 1, Math.floor(f * n))]);
+    return { mse: s / n, p95: q(0.95), p99: q(0.99) };
+}
+
+/** In-place Cholesky solve of M x = rhs (3 right-hand sides). Returns false if M is not positive definite. */
+function choleskySolve3(M: Float64Array, N: number, rhs: Float64Array): boolean {
+    for (let i = 0; i < N; i++) {
+        for (let j = 0; j <= i; j++) {
+            let s = M[i * N + j];
+            for (let k = 0; k < j; k++) s -= M[i * N + k] * M[j * N + k];
+            if (i === j) {
+                if (s <= 1e-12) return false;
+                M[i * N + i] = Math.sqrt(s);
+            } else M[i * N + j] = s / M[j * N + j];
+        }
+    }
+    for (let c = 0; c < 3; c++) {
+        for (let i = 0; i < N; i++) {
+            let s = rhs[i * 3 + c];
+            for (let k = 0; k < i; k++) s -= M[i * N + k] * rhs[k * 3 + c];
+            rhs[i * 3 + c] = s / M[i * N + i];
+        }
+        for (let i = N - 1; i >= 0; i--) {
+            let s = rhs[i * 3 + c];
+            for (let k = i + 1; k < N; k++) s -= M[k * N + i] * rhs[k * 3 + c];
+            rhs[i * 3 + c] = s / M[i * N + i];
+        }
+    }
+    return true;
+}
+
+/** Cell index and in-cell coordinate of `v` along the sorted lines L. */
+function cellOf(L: number[], v: number): number {
+    let c = 0;
+    while (c < L.length - 2 && v >= L[c + 1]) c++;
+    return c;
+}
+
+/**
+ * Least-squares node colours for the grid (X, Y): the bilinear surface that is closest to the
+ * samples. A tiny smoothness term gives nodes that no sample constrains (e.g. under a hole in the
+ * region) the value of their neighbours instead of leaving the system singular.
+ */
+function fitMesh(S: MeshSamples, X: number[], Y: number[]): MeshState | null {
+    const NC = X.length,
+        NR = Y.length,
+        N = NC * NR,
+        n = S.n;
+    if (MESH_M.length < N * N) MESH_M = new Float64Array(N * N);
+    else MESH_M.fill(0, 0, N * N);
+    const M = MESH_M;
+    if (MESH_CI.length < n) {
+        MESH_CI = new Int32Array(n);
+        MESH_UV = new Float64Array(2 * n);
+    }
+    const rhs = new Float64Array(N * 3);
+    for (let j = 0; j < n; j++) {
+        const c = cellOf(X, S.x[j]),
+            r = cellOf(Y, S.y[j]);
+        const u = clamp01((S.x[j] - X[c]) / (X[c + 1] - X[c])),
+            v = clamp01((S.y[j] - Y[r]) / (Y[r + 1] - Y[r]));
+        const i0 = r * NC + c;
+        MESH_CI[j] = i0;
+        MESH_UV[2 * j] = u;
+        MESH_UV[2 * j + 1] = v;
+        MESH_IDX[0] = i0;
+        MESH_IDX[1] = i0 + 1;
+        MESH_IDX[2] = i0 + NC;
+        MESH_IDX[3] = i0 + NC + 1;
+        MESH_WT[0] = (1 - u) * (1 - v);
+        MESH_WT[1] = u * (1 - v);
+        MESH_WT[2] = (1 - u) * v;
+        MESH_WT[3] = u * v;
+        for (let a = 0; a < 4; a++) {
+            const wa = MESH_WT[a],
+                ia = MESH_IDX[a];
+            for (let b = 0; b < 4; b++) M[ia * N + MESH_IDX[b]] += wa * MESH_WT[b];
+            rhs[ia * 3] += wa * S.rgb[3 * j];
+            rhs[ia * 3 + 1] += wa * S.rgb[3 * j + 1];
+            rhs[ia * 3 + 2] += wa * S.rgb[3 * j + 2];
+        }
+    }
+    const lam = (1e-3 * n) / N;
+    const tie = (a: number, b: number) => {
+        M[a * N + a] += lam;
+        M[b * N + b] += lam;
+        M[a * N + b] -= lam;
+        M[b * N + a] -= lam;
+    };
+    for (let r = 0; r < NR; r++)
+        for (let c = 0; c < NC; c++) {
+            if (c + 1 < NC) tie(r * NC + c, r * NC + c + 1);
+            if (r + 1 < NR) tie(r * NC + c, (r + 1) * NC + c);
+            M[(r * NC + c) * N + r * NC + c] += 1e-9 * lam;
+        }
+    if (!choleskySolve3(M, N, rhs)) return null;
+    for (let i = 0; i < rhs.length; i++) rhs[i] = clamp01(rhs[i]);
+
+    const res2 = new Float64Array(n);
+    for (let j = 0; j < n; j++) {
+        const i0 = MESH_CI[j],
+            u = MESH_UV[2 * j],
+            v = MESH_UV[2 * j + 1];
+        const w0 = (1 - u) * (1 - v),
+            w1 = u * (1 - v),
+            w2 = (1 - u) * v,
+            w3 = u * v;
+        const pr = w0 * rhs[i0 * 3] + w1 * rhs[(i0 + 1) * 3] + w2 * rhs[(i0 + NC) * 3] + w3 * rhs[(i0 + NC + 1) * 3];
+        const pg =
+            w0 * rhs[i0 * 3 + 1] +
+            w1 * rhs[(i0 + 1) * 3 + 1] +
+            w2 * rhs[(i0 + NC) * 3 + 1] +
+            w3 * rhs[(i0 + NC + 1) * 3 + 1];
+        const pb =
+            w0 * rhs[i0 * 3 + 2] +
+            w1 * rhs[(i0 + 1) * 3 + 2] +
+            w2 * rhs[(i0 + NC) * 3 + 2] +
+            w3 * rhs[(i0 + NC + 1) * 3 + 2];
+        const l = srgbToLabFast(pr, pg, pb);
+        res2[j] = (l[0] - S.lab[3 * j]) ** 2 + (l[1] - S.lab[3 * j + 1]) ** 2 + (l[2] - S.lab[3 * j + 2]) ** 2;
+    }
+    const st = residualStats(res2, S.cap);
+    return { X, Y, nodes: rhs, mse: st.mse, p95: st.p95, p99: st.p99, res2 };
+}
+
+/**
+ * Where to put one more grid line along an axis: inside the cell interval that holds the most
+ * residual error, at the error-weighted median, so the new line lands on the misfit.
+ */
+function proposeLine(S: MeshSamples, st: MeshState, axis: 0 | 1, minW: number): number | null {
+    const L = axis ? st.Y : st.X;
+    const co = axis ? S.y : S.x;
+    const E = new Float64Array(L.length - 1);
+    for (let j = 0; j < S.n; j++) E[cellOf(L, co[j])] += st.res2[j];
+    let k = -1;
+    for (let q = 0; q < E.length; q++) if (L[q + 1] - L[q] >= 2 * minW && (k < 0 || E[q] > E[k])) k = q;
+    if (k < 0 || E[k] <= 0) return null;
+    const lo = L[k],
+        hi = L[k + 1];
+    const items: [number, number][] = [];
+    let tot = 0;
+    for (let j = 0; j < S.n; j++)
+        if (cellOf(L, co[j]) === k) {
+            items.push([co[j], st.res2[j]]);
+            tot += st.res2[j];
+        }
+    items.sort((a, b) => a[0] - b[0]);
+    let acc = 0,
+        pos = (lo + hi) / 2;
+    for (const it of items) {
+        acc += it[1];
+        if (acc >= tot / 2) {
+            pos = it[0];
+            break;
+        }
+    }
+    return Math.min(hi - minW, Math.max(lo + minW, pos));
+}
+
+/** Is this error small enough to call the fit "practically the same" as the original? */
+function withinTol(mse: number, p95: number, p99: number, o: Params): boolean {
+    return mse <= o.meshTol * o.meshTol && p95 <= 2.5 * o.meshTol && p99 <= 3 * o.meshTol;
+}
+
+const withLine = (L: number[], v: number): number[] => [...L, v].sort((a, b) => a - b);
+const withoutLine = (L: number[], i: number): number[] => L.filter((_, k) => k !== i);
+
+/**
+ * Fallback for patterns where one extra line gains almost nothing but several together gain a lot
+ * (e.g. colour bands that wiggle): try a few uniform grids, cheapest first, and return the first one
+ * within tolerance, or else the most accurate one.
+ */
+function uniformMesh(S: MeshSamples, box: number[], minW: number[], o: Params): MeshState | null {
+    const sizes = [1, 2, 3, 4, 6, 8];
+    const cands: [number, number][] = [];
+    for (const a of sizes) for (const b of sizes) if ((a + 1) * (b + 1) <= o.meshMaxNodes) cands.push([a, b]);
+    cands.sort((p, q) => (p[0] + 1) * (p[1] + 1) - (q[0] + 1) * (q[1] + 1));
+    const line = (lo: number, hi: number, k: number) =>
+        Array.from({ length: k + 1 }, (_, i) => lo + ((hi - lo) * i) / k);
+    let best: MeshState | null = null;
+    for (const [a, b] of cands) {
+        if ((box[2] - box[0]) / a < minW[0] || (box[3] - box[1]) / b < minW[1]) continue;
+        const st = fitMesh(S, line(box[0], box[2], a), line(box[1], box[3], b));
+        if (!st) continue;
+        if (withinTol(st.mse, st.p95, st.p99, o)) return st;
+        if (!best || st.mse < best.mse) best = st;
+    }
+    return best;
+}
+
+/**
+ * Smallest mesh that reproduces the samples. Starts from one patch (4 nodes, which already covers
+ * any linear ramp) and keeps adding the single grid line (a column or a row) that buys the most error
+ * reduction per node, until the result is within tolerance or extra lines stop paying for themselves.
+ * Then lines that are not needed to stay within tolerance are removed again.
+ */
+function fitAdaptiveMesh(S: MeshSamples, box: number[], o: Params): { st: MeshState; ok: boolean } | null {
+    const passes = (s: MeshState) => withinTol(s.mse, s.p95, s.p99, o);
+    const minW = [Math.max(3, 0.04 * (box[2] - box[0])), Math.max(3, 0.04 * (box[3] - box[1]))];
+    const first = fitMesh(S, [box[0], box[2]], [box[1], box[3]]);
+    if (!first) return null;
+    let cur: MeshState = first;
+    let keep: MeshState = first;
+    let lowRun = 0;
+    while (!passes(cur) && cur.X.length * cur.Y.length < o.meshMaxNodes) {
+        let best: MeshState | null = null,
+            bestGain = 0;
+        for (const axis of [0, 1] as const) {
+            const pos = proposeLine(S, cur, axis, minW[axis]);
+            if (pos === null) continue;
+            const cand: MeshState | null = axis
+                ? fitMesh(S, cur.X, withLine(cur.Y, pos))
+                : fitMesh(S, withLine(cur.X, pos), cur.Y);
+            if (!cand) continue;
+            const cost = axis ? cur.X.length : cur.Y.length;
+            const gain = (cur.mse - cand.mse) / cost;
+            if (gain > bestGain) {
+                bestGain = gain;
+                best = cand;
+            }
+        }
+        if (!best) break;
+        lowRun = (cur.mse - best.mse) / cur.mse < 0.12 ? lowRun + 1 : 0;
+        cur = best;
+        if (lowRun === 0) keep = cur;
+        else if (lowRun >= 2) break;
+    }
+    if (!passes(cur)) {
+        const grid = uniformMesh(S, box, minW, o);
+        const stalled = lowRun ? keep : cur;
+        if (!grid || !(passes(grid) || grid.mse < stalled.mse)) return { st: stalled, ok: false };
+        if (!passes(grid)) return { st: grid, ok: false };
+        cur = grid;
+    }
+    cur = refineLines(S, cur, minW);
+
+    for (;;) {
+        let best: MeshState | null = null;
+        for (const axis of [0, 1] as const) {
+            const L = axis ? cur.Y : cur.X;
+            for (let i = 1; i < L.length - 1; i++) {
+                const cand: MeshState | null = axis
+                    ? fitMesh(S, cur.X, withoutLine(L, i))
+                    : fitMesh(S, withoutLine(L, i), cur.Y);
+                if (cand && passes(cand) && (!best || cand.mse < best.mse)) best = cand;
+            }
+        }
+        if (!best) break;
+        cur = best;
+    }
+    return { st: cur, ok: true };
+}
+
+/**
+ * Slide every interior grid line to where it helps most (a few trial offsets inside the gap to its
+ * neighbours, accepted only if the error drops). Well-placed lines mean fewer lines are needed.
+ */
+function refineLines(S: MeshSamples, st: MeshState, minW: number[]): MeshState {
+    let cur = st;
+    for (let pass = 0; pass < 2; pass++) {
+        let moved = false;
+        for (const axis of [0, 1] as const) {
+            for (let i = 1; i < (axis ? cur.Y : cur.X).length - 1; i++) {
+                const L = axis ? cur.Y : cur.X;
+                const lo = L[i - 1] + minW[axis],
+                    hi = L[i + 1] - minW[axis];
+                if (hi <= lo) continue;
+                for (const f of [-0.3, -0.12, 0.12, 0.3]) {
+                    const pos = Math.min(hi, Math.max(lo, L[i] + f * (f < 0 ? L[i] - L[i - 1] : L[i + 1] - L[i])));
+                    if (Math.abs(pos - L[i]) < 0.5) continue;
+                    const nl = L.slice();
+                    nl[i] = pos;
+                    const cand: MeshState | null = axis ? fitMesh(S, cur.X, nl) : fitMesh(S, nl, cur.Y);
+                    if (cand && cand.mse < cur.mse * 0.98) {
+                        cur = cand;
+                        moved = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!moved) break;
+    }
+    return cur;
+}
+
+/** Indices of the stops to keep so every dropped stop is within `eps` of the blend of its neighbours. */
+function reduceStops(off: number[], col: number[][], eps: number): number[] {
+    const keep = [0, off.length - 1];
+    for (;;) {
+        let worst = 0,
+            wk = -1;
+        for (let q = 0; q + 1 < keep.length; q++)
+            for (let k = keep[q] + 1; k < keep[q + 1]; k++) {
+                const a = keep[q],
+                    b = keep[q + 1];
+                const f = (off[k] - off[a]) / (off[b] - off[a] || 1);
+                let e = 0;
+                for (let c = 0; c < 3; c++)
+                    e = Math.max(e, Math.abs(col[a][c] + (col[b][c] - col[a][c]) * f - col[k][c]));
+                if (e > worst) {
+                    worst = e;
+                    wk = k;
+                }
+            }
+        if (worst <= eps || wk < 0) break;
+        keep.push(wk);
+        keep.sort((a, b) => a - b);
+    }
+    return keep;
+}
+
+/**
+ * Serialise a mesh as gradients + bands. `vertical` swaps the roles of rows and columns; the caller
+ * builds both and keeps the shorter. Identical neighbouring gradients are shared or merged.
+ */
+function meshMarkup(
+    st: MeshState,
+    vertical: boolean,
+    idBase: number,
+    fmt: (v: number) => string,
+    fmtT: (v: number) => string
+) {
+    const NC = st.X.length;
+    const O = vertical ? st.X : st.Y;
+    const I = vertical ? st.Y : st.X;
+    const at = (o: number, i: number): number[] => {
+        const k = (vertical ? i * NC + o : o * NC + i) * 3;
+        return [st.nodes[k], st.nodes[k + 1], st.nodes[k + 2]];
+    };
+    const span = I[I.length - 1] - I[0];
+    const off = I.map((v) => (v - I[0]) / span);
+    const sigs = new Map<string, string>();
+    let defs = "",
+        made = 0;
+    const lineFill: string[] = [];
+    for (let o = 0; o < O.length; o++) {
+        const col = I.map((_, i) => at(o, i));
+        const kept = reduceStops(off, col, 1.5 / 255);
+        const flat = kept.every((k) => col[k].every((v, c) => Math.abs(v - col[kept[0]][c]) <= 1.5 / 255));
+        const tags = flat
+            ? ""
+            : kept.map((k) => `<stop offset="${fmtT(off[k])}" stop-color="${hex(col[k])}"/>`).join("");
+        const sig = flat ? hex(col[kept[0]]) : tags;
+        let fill: string | undefined = sigs.get(sig);
+        if (fill === undefined) {
+            if (flat) fill = hex(col[kept[0]]);
+            else {
+                const id = "g" + (idBase + made++);
+                const a = fmt(I[0]),
+                    b = fmt(I[I.length - 1]);
+                const vec = vertical ? `y1="${a}" y2="${b}" x2="0"` : `x1="${a}" x2="${b}"`;
+                defs += `<linearGradient id="${id}" gradientUnits="userSpaceOnUse" ${vec}>${tags}</linearGradient>`;
+                fill = `url(#${id})`;
+            }
+            sigs.set(sig, fill);
+        }
+        lineFill.push(fill as string);
+    }
+    const mask = vertical ? "mh" : "mv";
+    const bands: { a: number; b: number; top: string; bot: string }[] = [];
+    for (let o = 0; o + 1 < O.length; o++) {
+        const band = { a: O[o], b: O[o + 1], top: lineFill[o], bot: lineFill[o + 1] };
+        const prev = bands[bands.length - 1];
+        if (prev && prev.top === prev.bot && band.top === band.bot && prev.top === band.top) prev.b = band.b;
+        else bands.push(band);
+    }
+    const rect = (a: number, b: number, fill: string, m: boolean): string => {
+        const geo = vertical
+            ? `x="${fmt(a)}" y="${fmt(I[0])}" width="${fmt(b - a)}" height="${fmt(span)}"`
+            : `x="${fmt(I[0])}" y="${fmt(a)}" width="${fmt(span)}" height="${fmt(b - a)}"`;
+        return `<rect ${geo} fill="${fill}"${m ? ` mask="url(#${mask})"` : ""}/>`;
+    };
+    let body = "";
+    for (const b of bands) {
+        body += rect(b.a, b.b, b.top, false);
+        if (b.bot !== b.top) body += rect(b.a, b.b, b.bot, true);
+    }
+    return { defs, body, made, mask: mask as "mv" | "mh" };
+}
+
+function maskDefs(kind: "mv" | "mh"): string {
+    const vec = kind === "mv" ? 'x2="0" y2="1"' : 'x2="1"';
+    /* The ramp is defined in the masked rect's own 0..1 box but painted on a larger rect, so it is
+       already at full strength (not anti-aliased) on the pixel where a band ends. */
+    return (
+        `<linearGradient id="${kind}g" gradientUnits="userSpaceOnUse" ${vec}><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient>` +
+        `<mask id="${kind}" maskContentUnits="objectBoundingBox"><rect x="-1" y="-1" width="3" height="3" fill="url(#${kind}g)"/></mask>`
+    );
 }
 
 /* ----------------------------------------------------------------- region */
@@ -1858,11 +2395,24 @@ export function imageDataToSVG(input: ImageDataLike, opts?: SVGOptions): string 
     for (const r of regionLists) processRegion(r.px, r.label, false, items, ctx);
     for (const r of inkLists) processRegion(r.px, r.label, true, items, ctx);
 
+    let body = "";
+    const masks = new Set<"mv" | "mh">();
+    let clips = 0;
+    for (const it of items) {
+        if (typeof it.fill === "string") {
+            body += `<path d="${it.d}" fill="${it.fill}"/>`;
+            continue;
+        }
+        const id = "c" + clips++;
+        ctx.defs.push(it.fill.defs, `<clipPath id="${id}" clip-rule="evenodd"><path d="${it.d}"/></clipPath>`);
+        masks.add(it.fill.mask);
+        body += `<g clip-path="url(#${id})" shape-rendering="crispEdges">${it.fill.body}</g>`;
+    }
+    for (const m of masks) ctx.defs.push(maskDefs(m));
+
     let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${outW}" height="${outH}">`;
     if (ctx.defs.length) svg += "<defs>" + ctx.defs.join("") + "</defs>";
-    svg += '<g fill-rule="evenodd">';
-    for (const it of items) svg += `<path d="${it.d}" fill="${it.fill}"/>`;
-    return svg + "</g></svg>";
+    return svg + '<g fill-rule="evenodd">' + body + "</g></svg>";
 }
 
 export default imageDataToSVG;
