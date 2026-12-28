@@ -7,11 +7,21 @@ import SliderControl from "@/components/slide-control";
 import SvgMarkupViewport from "@/components/svg-markup-viewport";
 import ThemeToggle from "@/components/theme-toggle";
 import { OPTIONS } from "@/lib/img-to-svg";
+import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type ConversionOptions = {
     [K in keyof typeof OPTIONS]: number;
 };
+
+const LINKS = [
+    { label: "Github", href: "https://github.com/ladiclock" },
+    { label: "Source code", href: "https://github.com/ladiclock/xavryn" },
+    {
+        label: "License",
+        href: "https://github.com/ladiclock/xavryn/blob/main/LICENSE",
+    },
+];
 
 function getDefaultOptions(): ConversionOptions {
     const defaults = {} as ConversionOptions;
@@ -305,7 +315,8 @@ export default function HomePage() {
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                {/* Desktop-only actions */}
+                <div className="hidden items-center gap-2 lg:flex">
                     {svgOutput && (
                         <>
                             <Button variant="secondary" onClick={handleCopySvg}>
@@ -560,7 +571,7 @@ export default function HomePage() {
                                             <Button
                                                 key={tab.id}
                                                 ref={(el) => {
-                                                    tabRefs.current[idx] = el;
+                                                    tabRefs.current[idx] = el as HTMLButtonElement;
                                                 }}
                                                 id={`tab-${tab.id}`}
                                                 variant={isSelected ? "primary" : "ghost"}
@@ -618,22 +629,50 @@ export default function HomePage() {
             </main>
 
             {/* Footer */}
-            <footer className="border-line bg-panel/80 flex flex-wrap items-center justify-between gap-4 border-t px-6 py-4 text-xs backdrop-blur">
-                <p className="text-soft">
-                    This project is open source and available on{" "}
-                    <a
-                        href="https://github.com/ladiclock/xavryn"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-ink focus-visible:ring-accent rounded font-medium underline hover:opacity-80 focus-visible:ring-2 focus-visible:outline-none"
-                    >
-                        GitHub
-                        <span className="sr-only"> (opens in a new tab)</span>
-                    </a>
-                    .
-                </p>
+            <footer className="border-line bg-panel/80 flex flex-col gap-4 border-t px-6 py-4 text-xs backdrop-blur lg:flex-row lg:items-center lg:justify-between">
+                {/* Mobile-only Bottom Action Bar */}
+                {file && svgOutput && (
+                    <div className="flex items-center gap-2 lg:hidden">
+                        <Button
+                            variant="secondary"
+                            className="flex-1 text-xs whitespace-nowrap"
+                            onClick={handleCopySvg}
+                        >
+                            {copied ? "Copied" : "Copy SVG"}
+                        </Button>
+                        <Button variant="primary" className="flex-1 text-xs whitespace-nowrap" onClick={handleDownload}>
+                            Save SVG
+                        </Button>
+                    </div>
+                )}
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+                    <p className="text-soft flex items-center gap-2">
+                        <Image src="/images/ladiclock-symbol.svg" alt="" width={16} height={16} />
+                        <span>
+                            Open source by{" "}
+                            <Button
+                                variant="link"
+                                href="https://ladiclock.com"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                            >
+                                Ladiclock
+                            </Button>
+                            .
+                        </span>
+                    </p>
+
+                    <nav aria-label="Footer links" className="flex flex-wrap items-center gap-4">
+                        {LINKS.map(({ label, href }) => (
+                            <Button key={label} variant="link" href={href} target="_blank" rel="noopener noreferrer">
+                                {label}
+                            </Button>
+                        ))}
+                    </nav>
+                </div>
+
+                <div>
                     <ThemeToggle />
                 </div>
             </footer>

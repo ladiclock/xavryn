@@ -1,22 +1,36 @@
 import { cn } from "@/lib/utils";
-import { ButtonHTMLAttributes, forwardRef } from "react";
+import { AnchorHTMLAttributes, ButtonHTMLAttributes, forwardRef } from "react";
 
 export type ButtonVariant = keyof typeof VARIANT_CLASSES;
 export type ButtonSize = "sm" | "md" | "lg";
 
-export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ButtonBaseProps {
     variant?: ButtonVariant;
     size?: ButtonSize;
     fullWidth?: boolean;
+    className?: string;
+    children?: React.ReactNode;
 }
+
+type ButtonAsButton = ButtonBaseProps &
+    ButtonHTMLAttributes<HTMLButtonElement> & {
+        href?: undefined;
+    };
+
+type ButtonAsLink = ButtonBaseProps &
+    AnchorHTMLAttributes<HTMLAnchorElement> & {
+        href: string;
+    };
+
+export type ButtonProps = ButtonAsButton | ButtonAsLink;
 
 const STYLE_CLASSES = {
     primary:
-        "bg-accent text-white shadow-sm hover:opacity-90 enabled:active:opacity-80 enabled:active:shadow-none focus-visible:ring-accent focus-visible:ring-offset-2",
+        "bg-accent text-white shadow-sm hover:opacity-90 active:opacity-80 active:shadow-none focus-visible:ring-accent focus-visible:ring-offset-2",
     secondary:
-        "border border-line bg-panel text-ink shadow-xs hover:bg-panel-subtle enabled:active:bg-line-subtle enabled:active:shadow-none focus-visible:ring-accent",
-    ghost: "bg-transparent text-soft hover:bg-panel-subtle hover:text-ink enabled:active:bg-line-subtle enabled:active:text-ink focus-visible:ring-accent",
-    link: "bg-transparent text-accent font-medium hover:underline enabled:active:opacity-70 focus-visible:ring-accent p-0 h-auto",
+        "border border-line bg-panel text-ink shadow-xs hover:bg-panel-subtle active:bg-line-subtle active:shadow-none focus-visible:ring-accent",
+    ghost: "bg-transparent text-soft hover:bg-panel-subtle hover:text-ink active:bg-line-subtle active:text-ink focus-visible:ring-accent",
+    link: "bg-transparent text-soft hover:text-ink hover:underline font-medium active:opacity-70 focus-visible:ring-accent p-0 h-auto",
 } as const;
 
 const VARIANT_CLASSES = {
@@ -42,35 +56,57 @@ const ICON_SIZE_CLASSES: Record<ButtonSize, string> = {
     lg: "h-10.5 w-10.5 text-sm rounded-lg",
 };
 
-const Button = forwardRef<HTMLButtonElement, ButtonProps>(
-    ({ variant = "secondary", size = "md", type = "button", className = "", disabled, children, ...props }, ref) => {
-        const isIconVariant = variant.startsWith("icon:");
-        const isLinkVariant = variant === "link" || variant === "icon:link";
+const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>((props, ref) => {
+    const { variant = "secondary", size = "md", className = "", children, ...rest } = props;
 
-        const baseClasses =
-            "inline-flex cursor-pointer items-center justify-center font-medium transition focus-visible:ring-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 enabled:active:scale-[0.98]";
+    const isLink = "href" in props && props.href !== undefined;
+    const isIconVariant = variant.startsWith("icon:");
+    const isLinkVariant = variant === "link" || variant === "icon:link";
 
-        const spacingClasses = variant === "link" ? "" : isIconVariant ? ICON_SIZE_CLASSES[size] : SIZE_CLASSES[size];
+    const spacingClasses = isLinkVariant ? "" : isIconVariant ? ICON_SIZE_CLASSES[size] : SIZE_CLASSES[size];
+
+    const baseClasses =
+        "inline-flex cursor-pointer items-center justify-center font-medium transition focus-visible:ring-2 focus-visible:outline-none";
+
+    const interactiveClasses = isLink
+        ? "active:scale-[0.98]"
+        : "disabled:cursor-not-allowed disabled:opacity-50 enabled:active:scale-[0.98]";
+
+    const classes = cn(
+        baseClasses,
+        interactiveClasses,
+        VARIANT_CLASSES[variant],
+        spacingClasses,
+        isLinkVariant ? "rounded active:scale-100" : "",
+        className
+    );
+
+    if (isLink) {
+        const { href, ...linkProps } = rest as AnchorHTMLAttributes<HTMLAnchorElement> & {
+            href: string;
+        };
 
         return (
-            <button
-                ref={ref}
-                type={type}
-                disabled={disabled}
-                className={cn(
-                    baseClasses,
-                    VARIANT_CLASSES[variant],
-                    spacingClasses,
-                    isLinkVariant ? "rounded enabled:active:scale-100" : "",
-                    className
-                )}
-                {...props}
-            >
+            <a ref={ref as React.Ref<HTMLAnchorElement>} href={href} className={classes} {...linkProps}>
                 {children}
-            </button>
+            </a>
         );
     }
-);
+
+    const { type = "button", disabled, ...buttonProps } = rest as ButtonHTMLAttributes<HTMLButtonElement>;
+
+    return (
+        <button
+            ref={ref as React.Ref<HTMLButtonElement>}
+            type={type}
+            disabled={disabled}
+            className={classes}
+            {...buttonProps}
+        >
+            {children}
+        </button>
+    );
+});
 
 Button.displayName = "Button";
 
